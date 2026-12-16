@@ -1,0 +1,145 @@
+"""
+Checks the clock layout without X11 and renders preview PNGs.
+
+    python tests/test_layout.py [output_dir]
+
+Runs anywhere (no Steam Deck needed): it uses the same layout code the
+overlay uses, and paints the rectangles into an image.
+"""
+
+import os
+import struct
+import sys
+import zlib
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "py_modules"))
+
+import decky_time_overlay as o  # noqa: E402
+
+
+def inside(pts, x, y):
+    """Point in convex polygon (either winding), edges included."""
+    sign = 0
+    n = len(pts)
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        cross = (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1)
+        if cross:
+            if sign and (cross > 0) != (sign > 0):
+                return False
+            sign = cross
+    return True
+
+
+def fill_poly(img, pts, rgb, alpha):
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    for y in range(max(0, min(ys)), min(len(img), max(ys))):
+        row = img[y]
+        for x in range(max(0, min(xs)), min(len(row), max(xs))):
+            if inside(pts, x + 0.5, y + 0.5):
+                r, g, b = row[x]
+                row[x] = (round(r + (rgb[0] - r) * alpha), round(g + (rgb[1] - g) * alpha),
+                          round(b + (rgb[2] - b) * alpha))
+
+
+def render_png(path, settings, text, suffix, screen=(1280, 800)):
+    sw, sh = screen
+    bw, bh, polys = o.layout(settings, text, suffix)
+    ox, oy = o.place(settings, bw, bh, sw, sh)
+    # Subtle checkerboard "game" background so transparency is visible.
+    img = [[(46, 52, 62) if ((x // 16 + y // 16) % 2) else (54, 60, 72) for x in range(sw)]
+           for y in range(sh)]
+
+    def blend(rgb, alpha, x0, y0, w, h):
+        for y in range(max(0, y0), min(sh, y0 + h)):
+            row = img[y]
+            for x in range(max(0, x0), min(sw, x0 + w)):
+                r, g, b = row[x]
+                row[x] = (round(r + (rgb[0] - r) * alpha), round(g + (rgb[1] - g) * alpha),
+                          round(b + (rgb[2] - b) * alpha))
+
+    if settings["bg_opacity"] > 0:
+        blend(o.parse_color(settings["bg_color"], "#000"), settings["bg_opacity"] / 100, ox, oy, bw, bh)
+    fg = o.parse_color(settings["color"], "#fff")
+    for poly in polys:
+        fill_poly(img, [(ox + round(px), oy + round(py)) for px, py in poly], fg,
+                  settings["opacity"] / 100)
+
+    raw = b"".join(b"\x00" + bytes(c for px in row for c in px) for row in img)
+
+    def chunk(kind, data):
+        c = struct.pack(">I", len(data)) + kind + data
+        return c + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        f.write(chunk(b"IHDR", struct.pack(">IIBBBBB", sw, sh, 8, 2, 0, 0, 0)))
+        f.write(chunk(b"IDAT", zlib.compress(raw, 6)))
+        f.write(chunk(b"IEND", b""))
+
+
+def check():
+    s = dict(o.DEFAULTS)
+
+    # 24h text
+    s["format24"] = True
+    assert o.time_text(s, 0)[1] == ""
+    text, _ = o.time_text(s)
+    assert len(text) == 5 and text[2] == ":"
+
+    # 12h text has a suffix only when asked
+    s["format24"] = False
+    _, suffix = o.time_text(s)
+    assert suffix in ("AM", "PM")
+    s["show_ampm"] = False
+    assert o.time_text(s)[1] == ""
+
+    # Every glyph stays inside its box, for every size and style
+    for style in ("segment", "dots"):
+        for size in (12, 24, 48, 100, 300):
+            s = dict(o.DEFAULTS, style=style, size=size)
+            for bg in (0, 35):
+                s["bg_opacity"] = bg
+                bw, bh, polys = o.layout(s, "88:88:88", "PM")
+                assert polys
+                for poly in polys:
+                    assert len(poly) >= 4
+                    for px, py in poly:
+                        assert 0 <= px <= bw and 0 <= py <= bh, (style, size, px, py, bw, bh)
+
+    # Placement keeps the box on screen at the extremes
+    for x in (0, 50, 100):
+        for y in (0, 50, 100):
+            s = dict(o.DEFAULTS, x=x, y=y, size=48, margin=10)
+            bw, bh, _ = o.layout(s, "12:34", "")
+            px, py = o.place(s, bw, bh, 1280, 800)
+            assert 10 <= px and px + bw <= 1270
+            assert 10 <= py and py + bh <= 790
+
+    # Colour parsing
+    assert o.parse_color("#ff8000", None) == (255, 128, 0)
+    assert o.parse_color("abc", None) == (170, 187, 204)
+    assert o.parse_color("nope", "#000000") == (0, 0, 0)
+    assert o.argb((255, 255, 255), 100) == 0xFFFFFFFF
+    assert o.argb((255, 255, 255), 0) == 0
+    print("layout checks OK")
+
+
+if __name__ == "__main__":
+    check()
+    if len(sys.argv) > 1:
+        out = sys.argv[1]
+        os.makedirs(out, exist_ok=True)
+        D = o.DEFAULTS
+        render_png(os.path.join(out, "segment_top_right.png"), dict(D), "21:47", "")
+        render_png(os.path.join(out, "dots_bottom_left_12h.png"),
+                   dict(D, style="dots", x=0, y=100, format24=False, color="#3FE0FF", size=40),
+                   "9:47", "PM")
+        render_png(os.path.join(out, "segment_big_center_seconds.png"),
+                   dict(D, size=160, x=50, y=50, color="#FFE14D", bg_opacity=0, show_seconds=True),
+                   "21:47:05", "")
+        render_png(os.path.join(out, "segment_tiny_top_left.png"),
+                   dict(D, size=16, x=0, y=0, margin=4), "21:47", "")
+        print("previews written to", out)

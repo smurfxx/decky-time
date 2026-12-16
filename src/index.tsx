@@ -1,0 +1,328 @@
+import {
+  ButtonItem,
+  DropdownItem,
+  PanelSection,
+  PanelSectionRow,
+  Router,
+  SliderField,
+  ToggleField,
+  staticClasses,
+} from "@decky/ui";
+import { callable, definePlugin } from "@decky/api";
+import { useEffect, useRef, useState } from "react";
+import { FaClock } from "react-icons/fa";
+
+type Style = "segment" | "dots";
+
+interface Settings {
+  enabled: boolean;
+  only_in_game: boolean;
+  size: number;
+  x: number;
+  y: number;
+  margin: number;
+  color: string;
+  opacity: number;
+  bg_opacity: number;
+  bg_color: string;
+  style: Style;
+  format24: boolean;
+  show_seconds: boolean;
+  show_ampm: boolean;
+  blink_colon: boolean;
+}
+
+interface Status {
+  running: boolean;
+  error: string;
+}
+
+const getSettings = callable<[], Settings>("get_settings");
+const setSettings = callable<[changes: Partial<Settings>], Settings>("set_settings");
+const resetSettings = callable<[], Settings>("reset_settings");
+const setInGame = callable<[inGame: boolean], void>("set_in_game");
+const getStatus = callable<[], Status>("get_status");
+
+const COLORS = [
+  { data: "#FFFFFF", label: "White" },
+  { data: "#000000", label: "Black" },
+  { data: "#B0B0B0", label: "Grey" },
+  { data: "#FF4040", label: "Red" },
+  { data: "#FF9A2E", label: "Orange" },
+  { data: "#FFE14D", label: "Yellow" },
+  { data: "#4CFF6A", label: "Green" },
+  { data: "#3FE0FF", label: "Cyan" },
+  { data: "#4D8BFF", label: "Blue" },
+  { data: "#B46BFF", label: "Purple" },
+  { data: "#FF66C4", label: "Pink" },
+];
+
+const POSITIONS: { data: string; label: string; x: number; y: number }[] = [
+  { data: "tr", label: "Top right", x: 100, y: 0 },
+  { data: "tc", label: "Top center", x: 50, y: 0 },
+  { data: "tl", label: "Top left", x: 0, y: 0 },
+  { data: "ml", label: "Middle left", x: 0, y: 50 },
+  { data: "c", label: "Center", x: 50, y: 50 },
+  { data: "mr", label: "Middle right", x: 100, y: 50 },
+  { data: "bl", label: "Bottom left", x: 0, y: 100 },
+  { data: "bc", label: "Bottom center", x: 50, y: 100 },
+  { data: "br", label: "Bottom right", x: 100, y: 100 },
+];
+
+function positionKey(s: Settings): string {
+  return POSITIONS.find((p) => p.x === s.x && p.y === s.y)?.data ?? "custom";
+}
+
+function Content() {
+  const [settings, setLocal] = useState<Settings | null>(null);
+  const [status, setStatus] = useState<Status | null>(null);
+  const pending = useRef<Partial<Settings>>({});
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    getSettings().then(setLocal);
+    const refresh = () => getStatus().then(setStatus).catch(() => undefined);
+    refresh();
+    const id = setInterval(refresh, 2000);
+    return () => {
+      clearInterval(id);
+      flush();
+    };
+  }, []);
+
+  const flush = () => {
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = null;
+    const changes = pending.current;
+    pending.current = {};
+    if (Object.keys(changes).length) setSettings(changes);
+  };
+
+  // Update the panel immediately, send to the backend debounced so that
+  // dragging a slider does not rewrite the settings file on every step.
+  const update = (changes: Partial<Settings>, immediate = false) => {
+    setLocal((s) => (s ? { ...s, ...changes } : s));
+    pending.current = { ...pending.current, ...changes };
+    if (timer.current) clearTimeout(timer.current);
+    if (immediate) flush();
+    else timer.current = setTimeout(flush, 150);
+  };
+
+  if (!settings) {
+    return (
+      <PanelSection>
+        <PanelSectionRow>Loading…</PanelSectionRow>
+      </PanelSection>
+    );
+  }
+
+  const s = settings;
+  return (
+    <>
+      <PanelSection>
+        <PanelSectionRow>
+          <ToggleField
+            label="Show clock"
+            checked={s.enabled}
+            onChange={(v) => update({ enabled: v }, true)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Only while a game is running"
+            checked={s.only_in_game}
+            onChange={(v) => update({ only_in_game: v }, true)}
+          />
+        </PanelSectionRow>
+        {status && s.enabled && !status.running && status.error && (
+          <PanelSectionRow>
+            <div style={{ color: "#ff8080", fontSize: "12px", wordBreak: "break-word" }}>
+              {status.error}
+            </div>
+          </PanelSectionRow>
+        )}
+      </PanelSection>
+
+      <PanelSection title="Size & position">
+        <PanelSectionRow>
+          <SliderField
+            label="Size"
+            value={s.size}
+            min={12}
+            max={300}
+            step={2}
+            showValue
+            onChange={(v) => update({ size: v })}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem
+            label="Position"
+            rgOptions={[...POSITIONS, ...(positionKey(s) === "custom" ? [{ data: "custom", label: "Custom" }] : [])].map(
+              (p) => ({ data: p.data, label: p.label })
+            )}
+            selectedOption={positionKey(s)}
+            onChange={(opt) => {
+              const p = POSITIONS.find((p) => p.data === opt.data);
+              if (p) update({ x: p.x, y: p.y }, true);
+            }}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <SliderField
+            label="Horizontal (%)"
+            value={s.x}
+            min={0}
+            max={100}
+            step={1}
+            showValue
+            onChange={(v) => update({ x: v })}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <SliderField
+            label="Vertical (%)"
+            value={s.y}
+            min={0}
+            max={100}
+            step={1}
+            showValue
+            onChange={(v) => update({ y: v })}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <SliderField
+            label="Edge margin (px)"
+            value={s.margin}
+            min={0}
+            max={100}
+            step={1}
+            showValue
+            onChange={(v) => update({ margin: v })}
+          />
+        </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title="Look">
+        <PanelSectionRow>
+          <DropdownItem
+            label="Style"
+            rgOptions={[
+              { data: "segment", label: "7-segment" },
+              { data: "dots", label: "Dot matrix" },
+            ]}
+            selectedOption={s.style}
+            onChange={(opt) => update({ style: opt.data as Style }, true)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem
+            label="Color"
+            rgOptions={COLORS}
+            selectedOption={s.color}
+            onChange={(opt) => update({ color: opt.data }, true)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <SliderField
+            label="Opacity (%)"
+            value={s.opacity}
+            min={10}
+            max={100}
+            step={5}
+            showValue
+            onChange={(v) => update({ opacity: v })}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <SliderField
+            label="Background opacity (%)"
+            value={s.bg_opacity}
+            min={0}
+            max={100}
+            step={5}
+            showValue
+            onChange={(v) => update({ bg_opacity: v })}
+          />
+        </PanelSectionRow>
+        {s.bg_opacity > 0 && (
+          <PanelSectionRow>
+            <DropdownItem
+              label="Background color"
+              rgOptions={COLORS}
+              selectedOption={s.bg_color}
+              onChange={(opt) => update({ bg_color: opt.data }, true)}
+            />
+          </PanelSectionRow>
+        )}
+      </PanelSection>
+
+      <PanelSection title="Format">
+        <PanelSectionRow>
+          <ToggleField
+            label="24-hour clock"
+            checked={s.format24}
+            onChange={(v) => update({ format24: v }, true)}
+          />
+        </PanelSectionRow>
+        {!s.format24 && (
+          <PanelSectionRow>
+            <ToggleField
+              label="Show AM/PM"
+              checked={s.show_ampm}
+              onChange={(v) => update({ show_ampm: v }, true)}
+            />
+          </PanelSectionRow>
+        )}
+        <PanelSectionRow>
+          <ToggleField
+            label="Show seconds"
+            checked={s.show_seconds}
+            onChange={(v) => update({ show_seconds: v }, true)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Blinking colon"
+            checked={s.blink_colon}
+            onChange={(v) => update({ blink_colon: v }, true)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={() => resetSettings().then(setLocal)}>
+            Reset to defaults
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
+    </>
+  );
+}
+
+export default definePlugin(() => {
+  // Tell the backend whether a game is running, for "Only while a game is running".
+  let lastInGame: boolean | null = null;
+  const pollGame = () => {
+    let inGame = false;
+    try {
+      inGame = !!Router.MainRunningApp;
+    } catch {
+      inGame = false;
+    }
+    if (inGame !== lastInGame) {
+      lastInGame = inGame;
+      setInGame(inGame).catch(() => undefined);
+    }
+  };
+  pollGame();
+  const gamePoll = setInterval(pollGame, 2000);
+
+  return {
+    name: "Decky Time",
+    titleView: <div className={staticClasses.Title}>Decky Time</div>,
+    content: <Content />,
+    icon: <FaClock />,
+    onDismount() {
+      clearInterval(gamePoll);
+    },
+  };
+});

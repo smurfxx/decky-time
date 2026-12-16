@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""
+Decky Time - clock overlay process.
+
+Runs as a separate process (started by main.py with the system python3) and
+draws the current time on a transparent X11 window flagged with the
+GAMESCOPE_EXTERNAL_OVERLAY property, so gamescope composites it on top of
+whatever is on screen (games included).
+
+It only needs libX11 (always present on SteamOS) through ctypes: the digits
+are drawn as filled polygons, so they scale to any size without fonts.
+
+Usage: python3 decky_time_overlay.py /path/to/settings.json
+
+The settings file is re-read whenever it changes, so the plugin can tweak
+size, position and colours live without restarting this process.
+"""
+
+import ctypes
+import ctypes.util
+import json
+import math
+import os
+import sys
+import time
+
+# --------------------------------------------------------------------------
+# Settings
+# --------------------------------------------------------------------------
+
+DEFAULTS = {
+    "size": 48,            # digit height in pixels
+    "x": 100,              # horizontal position, 0 = left edge, 100 = right edge
+    "y": 0,                # vertical position, 0 = top edge, 100 = bottom edge
+    "margin": 12,          # distance from the screen edges, pixels
+    "color": "#FFFFFF",
+    "opacity": 85,         # clock opacity, percent
+    "bg_opacity": 35,      # background box opacity, percent (0 = no box)
+    "bg_color": "#000000",
+    "style": "segment",    # "segment" or "dots"
+    "format24": True,
+    "show_seconds": False,
+    "show_ampm": True,     # only used with the 12-hour format
+    "blink_colon": False,
+}
+
+
+def parse_color(value, fallback):
+    try:
+        v = str(value).strip().lstrip("#")
+        if len(v) == 3:
+            v = "".join(c * 2 for c in v)
+        if len(v) != 6:
+            raise ValueError
+        return int(v[0:2], 16), int(v[2:4], 16), int(v[4:6], 16)
+    except (ValueError, TypeError):
+        return parse_color(fallback, "#FFFFFF") if fallback else (255, 255, 255)
+
+
+def load_settings(path):
+    settings = dict(DEFAULTS)
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            settings.update({k: v for k, v in data.items() if k in DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    return settings
+
+
+def clamp(value, low, high):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        value = low
+    return max(low, min(high, value))
+
+
+# --------------------------------------------------------------------------
+# Glyph layout (pure Python, no X11: unit-testable anywhere)
+# --------------------------------------------------------------------------
+
+# Seven segment encoding: a, b, c, d, e, f, g
+SEGMENTS = {
+    "0": "abcdef", "1": "bc", "2": "abged", "3": "abgcd", "4": "fgbc",
+    "5": "afgcd", "6": "afgedc", "7": "abc", "8": "abcdefg", "9": "abcdfg",
+}
+
+# 5x7 dot matrix font
+DOTS = {
+    "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+    "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "2": ["01110", "10001", "00001", "00010", "00100", "01000", "11111"],
+    "3": ["11111", "00010", "00100", "00010", "00001", "10001", "01110"],
+    "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+    "6": ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
+    "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+    "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+    "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    "M": ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+}
+
+
+def time_text(settings, now=None):
+    """Return (main_text, suffix) e.g. ("09:41", "AM")."""
+    t = time.localtime(now)
+    hour = t.tm_hour
+    suffix = ""
+    if not settings["format24"]:
+        suffix = "AM" if hour < 12 else "PM"
+        hour = hour % 12 or 12
+        text = "%d:%02d" % (hour, t.tm_min)
+    else:
+        text = "%02d:%02d" % (hour, t.tm_min)
+    if settings["show_seconds"]:
+        text += ":%02d" % t.tm_sec
+    if settings["format24"] or not settings["show_ampm"]:
+        suffix = ""
+    return text, suffix
+
+
+def _rect(x, y, w, h):
+    return ((x, y), (x + w, y), (x + w, y + h), (x, y + h))
+
+
+def _hseg(x1, x2, cy, t):
+    """Horizontal hexagonal segment between centre points x1..x2 at height cy."""
+    k = t / 2.0
+    return ((x1, cy), (x1 + k, cy - k), (x2 - k, cy - k), (x2, cy), (x2 - k, cy + k), (x1 + k, cy + k))
+
+
+def _vseg(cx, y1, y2, t):
+    """Vertical hexagonal segment between centre points y1..y2 at column cx."""
+    k = t / 2.0
+    return ((cx, y1), (cx + k, y1 + k), (cx + k, y2 - k), (cx, y2), (cx - k, y2 - k), (cx - k, y1 + k))
+
+
+def _segment_glyph(ch, x, y, h, polys):
+    """Draw one seven segment glyph at (x, y) with height h, return its width."""
+    t = max(2.0, h * 0.13)                 # segment thickness
+    w = max(t * 3, h * 0.56)               # digit width
+    if ch == ":":
+        d = t * 1.1
+        polys.append(_rect(x, y + h * 0.30 - d / 2, d, d))
+        polys.append(_rect(x, y + h * 0.70 - d / 2, d, d))
+        return d
+    if ch == " ":
+        return t * 2
+    g = max(0.8, t * 0.12)                 # gap between segments
+    k = t / 2.0
+    left, right = x + k, x + w - k
+    top, mid, bot = y + k, y + h / 2.0, y + h - k
+    seg = {
+        "a": _hseg(left + g, right - g, top, t),
+        "g": _hseg(left + g, right - g, mid, t),
+        "d": _hseg(left + g, right - g, bot, t),
+        "f": _vseg(left, top + g, mid - g, t),
+        "b": _vseg(right, top + g, mid - g, t),
+        "e": _vseg(left, mid + g, bot - g, t),
+        "c": _vseg(right, mid + g, bot - g, t),
+    }
+    for s in SEGMENTS.get(ch, ""):
+        polys.append(seg[s])
+    return w
+
+
+def _dots_glyph(ch, x, y, h, polys):
+    """Draw one 5x7 dot matrix glyph at (x, y) with height h, return width."""
+    p = max(1.0, h / 7.0)                  # cell size
+    dot = max(1.0, p * 0.86)               # leave a small gap between dots
+    if ch == ":":
+        for row in (2, 4):
+            polys.append(_rect(x, y + row * p, dot, dot))
+        return dot
+    if ch == " ":
+        return p * 2
+    rows = DOTS.get(ch)
+    if not rows:
+        return p * 5
+    for r, line in enumerate(rows):
+        for c, bit in enumerate(line):
+            if bit == "1":
+                polys.append(_rect(x + c * p, y + r * p, dot, dot))
+    return p * 4 + dot
+
+
+def layout(settings, text, suffix, colon_visible=True):
+    """
+    Compute the clock shapes relative to the clock box origin.
+
+    Returns (box_w, box_h, polys): polys is a list of convex polygons, each
+    a tuple of (x, y) float points. The box includes the background padding.
+    """
+    h = int(clamp(settings["size"], 8, 600))
+    style = settings["style"]
+    glyph = _dots_glyph if style == "dots" else _segment_glyph
+    pad = round(h * 0.25) if settings["bg_opacity"] > 0 else 0
+    spacing = max(1.0, h * (0.12 if style == "dots" else 0.10))
+
+    polys = []
+    x = float(pad)
+    for i, ch in enumerate(text):
+        if i:
+            x += spacing
+        if ch == ":" and not colon_visible:
+            x += glyph(ch, x, pad, h, [])   # keep the width, draw nothing
+        else:
+            x += glyph(ch, x, pad, h, polys)
+
+    if suffix:
+        sh = max(7, round(h * 0.42))      # AM/PM in small dot matrix letters
+        x += h * 0.18
+        for i, ch in enumerate(suffix):
+            if i:
+                x += max(1.0, sh * 0.12)
+            x += _dots_glyph(ch, x, pad, sh, polys)
+
+    return int(math.ceil(x)) + pad, h + 2 * pad, polys
+
+
+def place(settings, box_w, box_h, screen_w, screen_h):
+    """Top-left corner of the clock box on screen."""
+    margin = int(clamp(settings["margin"], 0, 400))
+    free_w = max(0, screen_w - box_w - 2 * margin)
+    free_h = max(0, screen_h - box_h - 2 * margin)
+    x = margin + round(free_w * clamp(settings["x"], 0, 100) / 100.0)
+    y = margin + round(free_h * clamp(settings["y"], 0, 100) / 100.0)
+    return x, y
+
+
+def argb(rgb, opacity_percent):
+    """Premultiplied ARGB pixel value for a 32-bit TrueColor visual."""
+    a = clamp(opacity_percent, 0, 100) / 100.0
+    r, g, b = (round(c * a) for c in rgb)
+    return (round(a * 255) << 24) | (r << 16) | (g << 8) | b
+
+
+# --------------------------------------------------------------------------
+# X11 via ctypes
+# --------------------------------------------------------------------------
+
+class XVisualInfo(ctypes.Structure):
+    _fields_ = [
+        ("visual", ctypes.c_void_p),
+        ("visualid", ctypes.c_ulong),
+        ("screen", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("c_class", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+        ("colormap_size", ctypes.c_int),
+        ("bits_per_rgb", ctypes.c_int),
+    ]
+
+
+class XSetWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("background_pixmap", ctypes.c_ulong),
+        ("background_pixel", ctypes.c_ulong),
+        ("border_pixmap", ctypes.c_ulong),
+        ("border_pixel", ctypes.c_ulong),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("cursor", ctypes.c_ulong),
+    ]
+
+
+class XPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short)]
+
+
+TRUE_COLOR = 4
+ALLOC_NONE = 0
+INPUT_OUTPUT = 1
+CW_BACK_PIXEL = 1 << 1
+CW_BORDER_PIXEL = 1 << 3
+CW_COLORMAP = 1 << 13
+XA_CARDINAL = 6
+PROP_MODE_REPLACE = 0
+SHAPE_SET = 0
+SHAPE_INPUT = 2
+UNSORTED = 0
+CONVEX = 2
+COORD_MODE_ORIGIN = 0
+
+
+def load_lib(name, soname):
+    path = ctypes.util.find_library(name) or soname
+    return ctypes.CDLL(path)
+
+
+class Overlay:
+    def __init__(self):
+        x = load_lib("X11", "libX11.so.6")
+        self.x = x
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        x.XRootWindow.restype = ctypes.c_ulong
+        x.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x.XMatchVisualInfo.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, ctypes.POINTER(XVisualInfo)]
+        x.XCreateColormap.restype = ctypes.c_ulong
+        x.XCreateColormap.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int]
+        x.XCreateWindow.restype = ctypes.c_ulong
+        x.XCreateWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_int,
+                                    ctypes.c_uint, ctypes.c_void_p, ctypes.c_ulong,
+                                    ctypes.POINTER(XSetWindowAttributes)]
+        x.XInternAtom.restype = ctypes.c_ulong
+        x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+                                      ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        x.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
+        x.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x.XCreateGC.restype = ctypes.c_void_p
+        x.XCreateGC.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+        x.XCreatePixmap.restype = ctypes.c_ulong
+        x.XCreatePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+        x.XFreePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x.XSetForeground.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        x.XFillRectangle.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+                                     ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+        x.XFillPolygon.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+                                   ctypes.POINTER(XPoint), ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        x.XCopyArea.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint,
+                                ctypes.c_int, ctypes.c_int]
+        x.XFlush.argtypes = [ctypes.c_void_p]
+        x.XPending.argtypes = [ctypes.c_void_p]
+        x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        self.dpy = x.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError("cannot open X display %r" % os.environ.get("DISPLAY"))
+        screen = x.XDefaultScreen(self.dpy)
+        root = x.XRootWindow(self.dpy, screen)
+        self.width = x.XDisplayWidth(self.dpy, screen)
+        self.height = x.XDisplayHeight(self.dpy, screen)
+
+        vinfo = XVisualInfo()
+        if not x.XMatchVisualInfo(self.dpy, screen, 32, TRUE_COLOR, ctypes.byref(vinfo)):
+            raise RuntimeError("no 32-bit ARGB visual available")
+
+        attrs = XSetWindowAttributes()
+        attrs.colormap = x.XCreateColormap(self.dpy, root, vinfo.visual, ALLOC_NONE)
+        attrs.background_pixel = 0
+        attrs.border_pixel = 0
+        self.win = x.XCreateWindow(
+            self.dpy, root, 0, 0, self.width, self.height, 0, 32, INPUT_OUTPUT,
+            vinfo.visual, CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_COLORMAP, ctypes.byref(attrs))
+        x.XStoreName(self.dpy, self.win, b"Decky Time clock overlay")
+
+        # Ask gamescope to composite this window as an external overlay.
+        atom = x.XInternAtom(self.dpy, b"GAMESCOPE_EXTERNAL_OVERLAY", 0)
+        one = ctypes.c_long(1)
+        x.XChangeProperty(self.dpy, self.win, atom, XA_CARDINAL, 32, PROP_MODE_REPLACE,
+                          ctypes.byref(one), 1)
+
+        self._make_click_through()
+
+        x.XMapWindow(self.dpy, self.win)
+        self.gc = x.XCreateGC(self.dpy, self.win, 0, None)
+        self.pixmap = x.XCreatePixmap(self.dpy, self.win, self.width, self.height, 32)
+        x.XFlush(self.dpy)
+        self.last_box = None
+
+    def _make_click_through(self):
+        """Empty input shape: touches and clicks pass through the overlay."""
+        try:
+            xext = load_lib("Xext", "libXext.so.6")
+            xext.XShapeCombineRectangles.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            xext.XShapeCombineRectangles(self.dpy, self.win, SHAPE_INPUT, 0, 0, None, 0,
+                                         SHAPE_SET, UNSORTED)
+        except OSError as e:
+            print("click-through not available: %s" % e, flush=True)
+
+    def draw(self, settings, text, suffix, colon_visible):
+        x = self.x
+        box_w, box_h, polys = layout(settings, text, suffix, colon_visible)
+        ox, oy = place(settings, box_w, box_h, self.width, self.height)
+
+        # Clear only what the previous frame used, then draw into the pixmap.
+        x.XSetForeground(self.dpy, self.gc, 0)
+        if self.last_box:
+            lx, ly, lw, lh = self.last_box
+            x.XFillRectangle(self.dpy, self.pixmap, self.gc, lx, ly, lw, lh)
+        else:
+            x.XFillRectangle(self.dpy, self.pixmap, self.gc, 0, 0, self.width, self.height)
+
+        if settings["bg_opacity"] > 0:
+            bg = argb(parse_color(settings["bg_color"], "#000000"), settings["bg_opacity"])
+            x.XSetForeground(self.dpy, self.gc, bg)
+            x.XFillRectangle(self.dpy, self.pixmap, self.gc, ox, oy, box_w, box_h)
+
+        fg = argb(parse_color(settings["color"], "#FFFFFF"), settings["opacity"])
+        x.XSetForeground(self.dpy, self.gc, fg)
+        for poly in polys:
+            pts = (XPoint * len(poly))(*[XPoint(ox + round(px), oy + round(py)) for px, py in poly])
+            x.XFillPolygon(self.dpy, self.pixmap, self.gc, pts, len(poly), CONVEX, COORD_MODE_ORIGIN)
+
+        # Copy the union of the old and new boxes to the window.
+        nx, ny, nw, nh = ox, oy, box_w, box_h
+        if self.last_box:
+            lx, ly, lw, lh = self.last_box
+            ux, uy = min(lx, nx), min(ly, ny)
+            uw = max(lx + lw, nx + nw) - ux
+            uh = max(ly + lh, ny + nh) - uy
+        else:
+            ux, uy, uw, uh = 0, 0, self.width, self.height
+        x.XCopyArea(self.dpy, self.pixmap, self.win, self.gc, ux, uy, uw, uh, ux, uy)
+        x.XFlush(self.dpy)
+        self.last_box = (nx, ny, nw, nh)
+
+    def close(self):
+        try:
+            self.x.XCloseDisplay(self.dpy)
+        except Exception:
+            pass
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: decky_time_overlay.py SETTINGS.json", file=sys.stderr)
+        return 2
+    path = sys.argv[1]
+    overlay = Overlay()
+    print("overlay started on %dx%d" % (overlay.width, overlay.height), flush=True)
+
+    settings = load_settings(path)
+    mtime = None
+    last_state = None
+    last_full_redraw = 0.0
+    try:
+        while True:
+            try:
+                m = os.stat(path).st_mtime
+            except OSError:
+                m = None
+            if m != mtime:
+                mtime = m
+                settings = load_settings(path)
+                last_state = None
+
+            now = time.time()
+            text, suffix = time_text(settings, now)
+            colon_visible = not settings["blink_colon"] or int(now) % 2 == 0
+            state = (text, suffix, colon_visible)
+            # Redraw on change, and every few seconds in case the
+            # compositor dropped our contents.
+            if state != last_state or now - last_full_redraw > 5:
+                overlay.draw(settings, text, suffix, colon_visible)
+                last_state = state
+                last_full_redraw = now
+
+            # Drain any X events so the queue never grows.
+            while overlay.x.XPending(overlay.dpy):
+                ev = ctypes.create_string_buffer(192)
+                overlay.x.XNextEvent(overlay.dpy, ev)
+
+            # Wake shortly after the next second boundary.
+            time.sleep(max(0.05, 1.0 - (time.time() % 1.0) + 0.02)
+                       if settings["show_seconds"] or settings["blink_colon"]
+                       else 0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        overlay.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

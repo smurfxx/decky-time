@@ -1,0 +1,11 @@
+{
+  "name": "Decky Time",
+  "author": "smurfxx",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["clock", "overlay", "time"],
+    "description": "Shows the current time on top of your games, with adjustable size, position, color and style.",
+    "image": "https://opengraph.githubassets.com/1/smurfxx/decky-time"
+  }
+}

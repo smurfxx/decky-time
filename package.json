@@ -1,0 +1,51 @@
+{
+  "name": "decky-time",
+  "version": "1.0.0",
+  "description": "Always-visible clock overlay for the Steam Deck, with adjustable size, position and colors",
+  "type": "module",
+  "scripts": {
+    "build": "rollup -c",
+    "watch": "rollup -c -w",
+    "test": "python tests/test_layout.py",
+    "package": "python scripts/package.py"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smurfxx/decky-time.git"
+  },
+  "keywords": [
+    "decky",
+    "plugin",
+    "steam-deck",
+    "clock",
+    "overlay"
+  ],
+  "author": "smurfxx",
+  "license": "BSD-3-Clause",
+  "bugs": {
+    "url": "https://github.com/smurfxx/decky-time/issues"
+  },
+  "homepage": "https://github.com/smurfxx/decky-time#readme",
+  "devDependencies": {
+    "@decky/rollup": "^1.0.2",
+    "@decky/ui": "^4.11.0",
+    "@types/react": "19.1.1",
+    "@types/react-dom": "19.1.1",
+    "@types/webpack": "^5.28.5",
+    "rollup": "^4.53.3",
+    "typescript": "^5.6.2"
+  },
+  "dependencies": {
+    "@decky/api": "^1.1.3",
+    "react-icons": "^5.3.0",
+    "tslib": "^2.7.0"
+  },
+  "pnpm": {
+    "peerDependencyRules": {
+      "ignoreMissing": [
+        "react",
+        "react-dom"
+      ]
+    }
+  }
+}
