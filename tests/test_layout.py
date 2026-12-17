@@ -118,6 +118,23 @@ def check():
             assert 10 <= px and px + bw <= 1270
             assert 10 <= py and py + bh <= 790
 
+    # Same proportions on the Deck screen and on a 1080p / 4K display
+    base = dict(o.DEFAULTS, size=48, margin=12, x=100, y=0)
+    ref = None
+    for sw, sh in ((1280, 800), (1920, 1080), (3840, 2160)):
+        eff = o.effective_settings(base, sh)
+        bw, bh, _ = o.layout(eff, "12:34", "")
+        px, py = o.place(eff, bw, bh, sw, sh)
+        rel = (bh / sh, (px + bw) / sw, py / sh)
+        if ref is None:
+            ref = rel
+        else:
+            for got, want in zip(rel, ref):
+                assert abs(got - want) < 0.01, (sw, sh, rel, ref)
+    # ...and fixed pixels when the option is off
+    off = dict(base, scale_with_resolution=False)
+    assert o.effective_settings(off, 2160)["size"] == 48
+
     # Colour parsing
     assert o.parse_color("#ff8000", None) == (255, 128, 0)
     assert o.parse_color("abc", None) == (170, 187, 204)

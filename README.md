@@ -13,6 +13,8 @@ A [Decky Loader](https://decky.xyz/) plugin that keeps the current time (`hh:mm`
 - **Look**: 7-segment or dot-matrix style, 11 colours, clock opacity, and an optional background box with its own colour and opacity.
 - **Format**: 24 h or 12 h (with or without AM/PM), optional seconds, optional blinking colon.
 - **Only while a game is running**, if you don't need it in the Steam menus.
+- **Same proportions when docked**: size and margin are set for the Deck's 800 px tall screen and scaled to the current resolution, so the clock looks the same on a 1080p or 4K TV. The overlay follows resolution changes while it runs. You can turn this off to keep fixed pixels.
+- **Updates from GitHub**: the plugin checks the latest GitHub release at startup and every 6 hours, shows a notification, and installs the update through Decky's own install dialog. You can turn off the automatic check and check by hand from the panel.
 
 Every change applies live and is saved in `settings.json` in the plugin's folder under `~/homebrew/settings/`.
 
@@ -41,6 +43,14 @@ pnpm run package    # creates out/decky-time-v<version>.zip
 
 1. On the Deck, open Decky → Settings → General and turn on **Developer mode**.
 2. In the new **Developer** section, use **Install plugin from ZIP file** with the zip from `pnpm run package`. If the zip is published as a GitHub release asset, you can use **Install plugin from URL** instead.
+
+## Releasing a new version
+
+1. Bump `version` in `package.json`.
+2. `pnpm run build && pnpm run package`.
+3. Create a GitHub release with tag `v<version>` and attach `out/decky-time-v<version>.zip`.
+
+Installed copies find the new release by themselves. The repository has to be public, because the update check uses GitHub's public API.
 
 ## License
 

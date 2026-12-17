@@ -27,10 +27,16 @@ with adjustable size, position, style, colours and format. See `README.md` for f
   (without `--skipLibCheck`, conflicts between the two @decky/ui versions inside node_modules make it fail; this is not our code)
 
 ## Status
-- v1.0.0 is pushed to `main`. GitHub release `v1.0.0` has the zip attached.
+- v1.0.0 (2026-12-16): tested by the user on the Steam Deck and **works**.
+- v1.1.0 (2026-12-17), released on GitHub:
+  - Keep proportions when docked: size and margin are relative to the Deck's 800 px screen (`scale_with_resolution`,
+    `effective_settings()` in the overlay), and the overlay follows resolution changes (`check_resize()`, polls `XGetGeometry` on the root window).
+  - The watchdog retries every 30 s after 5 quick failures instead of giving up.
+  - Updates: `src/updater.ts` reads `releases/latest` from GitHub (via `fetchNoCors`), and installs with
+    `window.DeckyBackend.call("utilities/install_plugin", url, "Decky Time", version, "", 2)`. Decky shows its own
+    confirmation dialog. Automatic check 30 s after startup and every 6 h (`check_updates` setting), with a toast.
+  - Not yet tested on the Deck: docked behaviour and the update flow (the first real test will be v1.1.0 → the next version).
 - Verified on PC: frontend build, type check, layout tests, visual previews.
-- **Not yet tested on a real Steam Deck.** The user was going to test it on the evening of 2026-12-16.
-  The overlay part (X11/gamescope, `DISPLAY=:0`, system python3, premultiplied alpha) is the one most at risk.
 - In this repo the git email is the GitHub noreply address (`git config user.email`), because a push with the private email is rejected.
   Set it the same way on a new PC:
   `git config user.email "$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"`
@@ -42,8 +48,10 @@ with adjustable size, position, style, colours and format. See `README.md` for f
 - **Note:** the repo is currently PRIVATE, so the release URL doesn't work from the Deck without authentication.
   To test before making it public: copy the zip to the Deck and use "Install plugin from ZIP file".
   For public distribution the repo has to become public, and this file has to be deleted first.
+  The update check also works only with a public repository (with a private one GitHub answers 404).
 
 ## Possible next steps
 - Fix whatever comes up in the Deck test (ask the user for the error shown in the panel and for `overlay.log`).
-- Handle a change of screen resolution (external monitor): the overlay reads the size only at startup.
-- For each new version: bump `package.json`, `pnpm run build && pnpm run package`, and create a new GitHub release with the zip.
+- Verify the docked behaviour and the v1.1.0 → next-version update on the Deck.
+- For each new version: bump `package.json`, `pnpm run build && pnpm run package`, and create a GitHub release
+  `v<version>` with the zip attached. The updater needs the zip asset and a public repository.

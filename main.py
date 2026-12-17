@@ -28,11 +28,15 @@ DEFAULT_SETTINGS = {
     "show_seconds": False,
     "show_ampm": True,
     "blink_colon": False,
+    "scale_with_resolution": True,
+    "check_updates": True,
 }
 
 # If the overlay dies this many times in a row shortly after starting,
-# stop retrying and report the error in the plugin panel.
+# report the error in the plugin panel and only retry every SLOW_RETRY
+# seconds (the display can vanish for a moment while docking).
 MAX_QUICK_FAILURES = 5
+SLOW_RETRY = 30
 
 
 def find_python():
@@ -153,7 +157,8 @@ class Plugin:
                     self.last_error = f"Overlay exited (code {code}): {self._tail_log()}"
                     decky.logger.warning(self.last_error)
                 if self._should_run() and not self._running():
-                    if self.quick_failures < MAX_QUICK_FAILURES:
+                    if (self.quick_failures < MAX_QUICK_FAILURES
+                            or time.time() - self.started_at > SLOW_RETRY):
                         self._start()
                 elif not self._should_run() and self._running():
                     self._stop()
@@ -188,6 +193,7 @@ class Plugin:
         return {
             "running": self._running(),
             "error": "" if self._running() else self.last_error,
+            "version": getattr(decky, "DECKY_PLUGIN_VERSION", ""),
         }
 
     # ------------------------------------------------------------------ lifecycle

@@ -42,7 +42,13 @@ DEFAULTS = {
     "show_seconds": False,
     "show_ampm": True,     # only used with the 12-hour format
     "blink_colon": False,
+    # Size and margin are meant for the Deck's own 800 px tall screen and
+    # are scaled to the current resolution (e.g. x1.35 on a 1080p TV), so
+    # the clock keeps the same proportions when docked.
+    "scale_with_resolution": True,
 }
+
+REFERENCE_HEIGHT = 800  # Steam Deck LCD/OLED: 1280x800
 
 
 def parse_color(value, fallback):
@@ -195,7 +201,7 @@ def layout(settings, text, suffix, colon_visible=True):
     Returns (box_w, box_h, polys): polys is a list of convex polygons, each
     a tuple of (x, y) float points. The box includes the background padding.
     """
-    h = int(clamp(settings["size"], 8, 600))
+    h = int(round(clamp(settings["size"], 8, 2000)))
     style = settings["style"]
     glyph = _dots_glyph if style == "dots" else _segment_glyph
     pad = round(h * 0.25) if settings["bg_opacity"] > 0 else 0
@@ -222,9 +228,20 @@ def layout(settings, text, suffix, colon_visible=True):
     return int(math.ceil(x)) + pad, h + 2 * pad, polys
 
 
+def effective_settings(settings, screen_h):
+    """Settings with size and margin scaled to the screen, if enabled."""
+    if not settings.get("scale_with_resolution") or screen_h <= 0:
+        return settings
+    scale = screen_h / float(REFERENCE_HEIGHT)
+    eff = dict(settings)
+    eff["size"] = clamp(settings["size"], 8, 600) * scale
+    eff["margin"] = clamp(settings["margin"], 0, 400) * scale
+    return eff
+
+
 def place(settings, box_w, box_h, screen_w, screen_h):
     """Top-left corner of the clock box on screen."""
-    margin = int(clamp(settings["margin"], 0, 400))
+    margin = int(round(clamp(settings["margin"], 0, 1200)))
     free_w = max(0, screen_w - box_w - 2 * margin)
     free_h = max(0, screen_h - box_h - 2 * margin)
     x = margin + round(free_w * clamp(settings["x"], 0, 100) / 100.0)
@@ -345,14 +362,22 @@ class Overlay:
         x.XPending.argtypes = [ctypes.c_void_p]
         x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x.XGetGeometry.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                                   ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                                   ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+                                   ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+        x.XMoveResizeWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_uint, ctypes.c_uint]
 
         self.dpy = x.XOpenDisplay(None)
         if not self.dpy:
             raise RuntimeError("cannot open X display %r" % os.environ.get("DISPLAY"))
         screen = x.XDefaultScreen(self.dpy)
         root = x.XRootWindow(self.dpy, screen)
+        self.root = root
         self.width = x.XDisplayWidth(self.dpy, screen)
         self.height = x.XDisplayHeight(self.dpy, screen)
+        self.width, self.height = self.root_size() or (self.width, self.height)
 
         vinfo = XVisualInfo()
         if not x.XMatchVisualInfo(self.dpy, screen, 32, TRUE_COLOR, ctypes.byref(vinfo)):
@@ -381,6 +406,31 @@ class Overlay:
         x.XFlush(self.dpy)
         self.last_box = None
 
+    def root_size(self):
+        """Current size of the root window (follows resolution changes)."""
+        r = ctypes.c_ulong()
+        xx, yy = ctypes.c_int(), ctypes.c_int()
+        w, h, b, d = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+        if not self.x.XGetGeometry(self.dpy, self.root, ctypes.byref(r), ctypes.byref(xx),
+                                   ctypes.byref(yy), ctypes.byref(w), ctypes.byref(h),
+                                   ctypes.byref(b), ctypes.byref(d)):
+            return None
+        return w.value, h.value
+
+    def check_resize(self):
+        """Follow the screen size, e.g. when docking to an external display."""
+        size = self.root_size()
+        if not size or size == (self.width, self.height) or 0 in size:
+            return False
+        self.width, self.height = size
+        x = self.x
+        x.XMoveResizeWindow(self.dpy, self.win, 0, 0, self.width, self.height)
+        x.XFreePixmap(self.dpy, self.pixmap)
+        self.pixmap = x.XCreatePixmap(self.dpy, self.win, self.width, self.height, 32)
+        self.last_box = None  # full clear and copy on the next draw
+        print("screen resized to %dx%d" % size, flush=True)
+        return True
+
     def _make_click_through(self):
         """Empty input shape: touches and clicks pass through the overlay."""
         try:
@@ -395,6 +445,7 @@ class Overlay:
 
     def draw(self, settings, text, suffix, colon_visible):
         x = self.x
+        settings = effective_settings(settings, self.height)
         box_w, box_h, polys = layout(settings, text, suffix, colon_visible)
         ox, oy = place(settings, box_w, box_h, self.width, self.height)
 
@@ -458,6 +509,9 @@ def main():
             if m != mtime:
                 mtime = m
                 settings = load_settings(path)
+                last_state = None
+
+            if overlay.check_resize():
                 last_state = None
 
             now = time.time()

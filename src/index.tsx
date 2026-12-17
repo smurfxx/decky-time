@@ -8,9 +8,10 @@ import {
   ToggleField,
   staticClasses,
 } from "@decky/ui";
-import { callable, definePlugin } from "@decky/api";
+import { callable, definePlugin, toaster } from "@decky/api";
 import { useEffect, useRef, useState } from "react";
 import { FaClock } from "react-icons/fa";
+import { UpdateInfo, checkForUpdate, installUpdate } from "./updater";
 
 type Style = "segment" | "dots";
 
@@ -30,11 +31,14 @@ interface Settings {
   show_seconds: boolean;
   show_ampm: boolean;
   blink_colon: boolean;
+  scale_with_resolution: boolean;
+  check_updates: boolean;
 }
 
 interface Status {
   running: boolean;
   error: string;
+  version: string;
 }
 
 const getSettings = callable<[], Settings>("get_settings");
@@ -68,6 +72,104 @@ const POSITIONS: { data: string; label: string; x: number; y: number }[] = [
   { data: "bc", label: "Bottom center", x: 50, y: 100 },
   { data: "br", label: "Bottom right", x: 100, y: 100 },
 ];
+
+// ---------------------------------------------------------------- updates
+
+let availableUpdate: UpdateInfo | null = null;
+let notifiedVersion = "";
+const updateListeners = new Set<(u: UpdateInfo | null) => void>();
+
+function setAvailableUpdate(u: UpdateInfo | null) {
+  availableUpdate = u;
+  updateListeners.forEach((l) => l(u));
+}
+
+async function runUpdateCheck(notify: boolean): Promise<UpdateInfo | null> {
+  const { version } = await getStatus();
+  const update = await checkForUpdate(version);
+  setAvailableUpdate(update);
+  if (update && notify && notifiedVersion !== update.version) {
+    notifiedVersion = update.version;
+    toaster.toast({
+      title: "Decky Time update available",
+      body: `Version ${update.version} is ready: open Decky Time to install it.`,
+    });
+  }
+  return update;
+}
+
+function Updates({ settings, update }: { settings: Settings; update: (c: Partial<Settings>, immediate?: boolean) => void }) {
+  const [version, setVersion] = useState("");
+  const [info, setInfo] = useState<UpdateInfo | null>(availableUpdate);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    getStatus().then((s) => setVersion(s.version)).catch(() => undefined);
+    updateListeners.add(setInfo);
+    return () => {
+      updateListeners.delete(setInfo);
+    };
+  }, []);
+
+  const check = async () => {
+    setBusy(true);
+    setMessage("Checking…");
+    try {
+      const u = await runUpdateCheck(false);
+      setMessage(u ? "" : "You have the latest version.");
+    } catch (e) {
+      setMessage(`Cannot check for updates: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const install = async () => {
+    if (!info) return;
+    setBusy(true);
+    try {
+      await installUpdate(info);
+      setMessage("Confirm the installation in the Decky dialog.");
+    } catch (e) {
+      setMessage(`Cannot start the update: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <PanelSection title={version ? `Updates (installed: ${version})` : "Updates"}>
+      <PanelSectionRow>
+        <ToggleField
+          label="Check for updates automatically"
+          checked={settings.check_updates}
+          onChange={(v) => update({ check_updates: v }, true)}
+        />
+      </PanelSectionRow>
+      {info ? (
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={busy} onClick={install}>
+            Install version {info.version}
+          </ButtonItem>
+        </PanelSectionRow>
+      ) : (
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={busy} onClick={check}>
+            Check for updates
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
+      {message && (
+        <PanelSectionRow>
+          <div style={{ fontSize: "12px", wordBreak: "break-word" }}>{message}</div>
+        </PanelSectionRow>
+      )}
+    </PanelSection>
+  );
+}
+
+// ---------------------------------------------------------------- panel
 
 function positionKey(s: Settings): string {
   return POSITIONS.find((p) => p.x === s.x && p.y === s.y)?.data ?? "custom";
@@ -191,6 +293,14 @@ function Content() {
           />
         </PanelSectionRow>
         <PanelSectionRow>
+          <ToggleField
+            label="Keep proportions on any screen"
+            description="Size and margin are scaled from the Deck's screen to the current resolution, e.g. when docked to a TV or monitor."
+            checked={s.scale_with_resolution}
+            onChange={(v) => update({ scale_with_resolution: v }, true)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
           <SliderField
             label="Edge margin (px)"
             value={s.margin}
@@ -294,6 +404,8 @@ function Content() {
           </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
+
+      <Updates settings={s} update={update} />
     </>
   );
 }
@@ -316,6 +428,18 @@ export default definePlugin(() => {
   pollGame();
   const gamePoll = setInterval(pollGame, 2000);
 
+  // Look for updates shortly after startup, then every 6 hours.
+  const autoCheck = async () => {
+    try {
+      const settings = await getSettings();
+      if (settings.check_updates) await runUpdateCheck(true);
+    } catch (e) {
+      console.warn("Decky Time: update check failed", e);
+    }
+  };
+  const firstCheck = setTimeout(autoCheck, 30 * 1000);
+  const updatePoll = setInterval(autoCheck, 6 * 60 * 60 * 1000);
+
   return {
     name: "Decky Time",
     titleView: <div className={staticClasses.Title}>Decky Time</div>,
@@ -323,6 +447,8 @@ export default definePlugin(() => {
     icon: <FaClock />,
     onDismount() {
       clearInterval(gamePoll);
+      clearTimeout(firstCheck);
+      clearInterval(updatePoll);
     },
   };
 });

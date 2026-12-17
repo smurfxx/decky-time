@@ -1,6 +1,6 @@
 {
   "name": "decky-time",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Always-visible clock overlay for the Steam Deck, with adjustable size, position and colors",
   "type": "module",
   "scripts": {
