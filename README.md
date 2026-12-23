@@ -12,6 +12,7 @@ A [Decky Loader](https://decky.xyz/) plugin that keeps the current time (`hh:mm`
 - **Position**: 9 presets (corners, edges, centre), or any spot with the horizontal and vertical sliders (0–100 %). The edge margin is adjustable too.
 - **Look**: 7-segment or dot-matrix style, 11 colours, clock opacity, and an optional background box with its own colour and opacity.
 - **Format**: 24 h or 12 h (with or without AM/PM), optional seconds, optional blinking colon.
+- **Battery** (optional, off by default): the Deck's charge percentage next to the time.
 - **Only while a game is running**, if you don't need it in the Steam menus.
 - **Same proportions when docked**: size and margin are set for the Deck's 800 px tall screen and scaled to the current resolution, so the clock looks the same on a 1080p or 4K TV. The overlay follows resolution changes while it runs. You can turn this off to keep fixed pixels.
 - **Updates from GitHub**: the plugin checks the latest GitHub release at startup and every 6 hours, shows a notification, and installs the update through Decky's own install dialog. You can turn off the automatic check and check by hand from the panel.

@@ -28,6 +28,7 @@ DEFAULT_SETTINGS = {
     "show_seconds": False,
     "show_ampm": True,
     "blink_colon": False,
+    "show_battery": False,
     "scale_with_resolution": True,
     "check_updates": True,
 }

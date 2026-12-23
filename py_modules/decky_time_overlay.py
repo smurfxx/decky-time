@@ -42,11 +42,15 @@ DEFAULTS = {
     "show_seconds": False,
     "show_ampm": True,     # only used with the 12-hour format
     "blink_colon": False,
+    "show_battery": False,  # battery percentage next to the time
     # Size and margin are meant for the Deck's own 800 px tall screen and
     # are scaled to the current resolution (e.g. x1.35 on a 1080p TV), so
     # the clock keeps the same proportions when docked.
     "scale_with_resolution": True,
 }
+
+POWER_SUPPLY_DIR = "/sys/class/power_supply"
+BATTERY_POLL = 10  # seconds between battery readings
 
 REFERENCE_HEIGHT = 800  # Steam Deck LCD/OLED: 1280x800
 
@@ -81,6 +85,30 @@ def clamp(value, low, high):
     except (TypeError, ValueError):
         value = low
     return max(low, min(high, value))
+
+
+def read_battery(base=POWER_SUPPLY_DIR):
+    """Charge of the system battery in percent, or None if there is none."""
+    def read(name, key):
+        try:
+            with open(os.path.join(base, name, key)) as f:
+                return f.read().strip()
+        except (OSError, ValueError):
+            return ""
+
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return None
+    for name in names:
+        # Scope "Device" means a peripheral, e.g. a wireless controller.
+        if read(name, "type") != "Battery" or read(name, "scope") == "Device":
+            continue
+        try:
+            return max(0, min(100, int(read(name, "capacity"))))
+        except ValueError:
+            continue
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -194,7 +222,18 @@ def _dots_glyph(ch, x, y, h, polys):
     return p * 4 + dot
 
 
-def layout(settings, text, suffix, colon_visible=True):
+def _percent_glyph(x, y, h, polys):
+    """Draw a percent sign at (x, y) with height h, return its width."""
+    d = max(2.0, h * 0.24)                 # size of the two squares
+    s = max(1.5, h * 0.13)                 # thickness of the slash
+    w = max(d * 2 + s, h * 0.66)
+    polys.append(_rect(x, y, d, d))
+    polys.append(_rect(x + w - d, y + h - d, d, d))
+    polys.append(((x + w - s, y), (x + w, y), (x + s, y + h), (x, y + h)))
+    return w
+
+
+def layout(settings, text, suffix, colon_visible=True, battery=None):
     """
     Compute the clock shapes relative to the clock box origin.
 
@@ -224,6 +263,15 @@ def layout(settings, text, suffix, colon_visible=True):
             if i:
                 x += max(1.0, sh * 0.12)
             x += _dots_glyph(ch, x, pad, sh, polys)
+
+    if battery is not None:
+        # Smaller than the time and centred on it, so the two don't mix up.
+        bh = max(7, round(h * 0.6))
+        by = pad + (h - bh) / 2.0
+        x += h * 0.4
+        for ch in str(battery):
+            x += glyph(ch, x, by, bh, polys) + spacing * 0.6
+        x += _percent_glyph(x, by, bh, polys)
 
     return int(math.ceil(x)) + pad, h + 2 * pad, polys
 
@@ -443,10 +491,10 @@ class Overlay:
         except OSError as e:
             print("click-through not available: %s" % e, flush=True)
 
-    def draw(self, settings, text, suffix, colon_visible):
+    def draw(self, settings, text, suffix, colon_visible, battery=None):
         x = self.x
         settings = effective_settings(settings, self.height)
-        box_w, box_h, polys = layout(settings, text, suffix, colon_visible)
+        box_w, box_h, polys = layout(settings, text, suffix, colon_visible, battery)
         ox, oy = place(settings, box_w, box_h, self.width, self.height)
 
         # Clear only what the previous frame used, then draw into the pixmap.
@@ -500,6 +548,8 @@ def main():
     mtime = None
     last_state = None
     last_full_redraw = 0.0
+    battery = None
+    battery_read_at = None
     try:
         while True:
             try:
@@ -517,11 +567,16 @@ def main():
             now = time.time()
             text, suffix = time_text(settings, now)
             colon_visible = not settings["blink_colon"] or int(now) % 2 == 0
-            state = (text, suffix, colon_visible)
+            if not settings["show_battery"]:
+                battery = battery_read_at = None
+            elif battery_read_at is None or time.monotonic() - battery_read_at >= BATTERY_POLL:
+                battery = read_battery()
+                battery_read_at = time.monotonic()
+            state = (text, suffix, colon_visible, battery)
             # Redraw on change, and every few seconds in case the
             # compositor dropped our contents.
             if state != last_state or now - last_full_redraw > 5:
-                overlay.draw(settings, text, suffix, colon_visible)
+                overlay.draw(settings, text, suffix, colon_visible, battery)
                 last_state = state
                 last_full_redraw = now
 

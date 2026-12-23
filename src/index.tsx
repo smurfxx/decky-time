@@ -31,6 +31,7 @@ interface Settings {
   show_seconds: boolean;
   show_ampm: boolean;
   blink_colon: boolean;
+  show_battery: boolean;
   scale_with_resolution: boolean;
   check_updates: boolean;
 }
@@ -396,6 +397,13 @@ function Content() {
             label="Blinking colon"
             checked={s.blink_colon}
             onChange={(v) => update({ blink_colon: v }, true)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Show battery percentage"
+            checked={s.show_battery}
+            onChange={(v) => update({ show_battery: v }, true)}
           />
         </PanelSectionRow>
         <PanelSectionRow>

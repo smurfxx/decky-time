@@ -10,6 +10,7 @@ overlay uses, and paints the rectangles into an image.
 import os
 import struct
 import sys
+import tempfile
 import zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "py_modules"))
@@ -44,9 +45,9 @@ def fill_poly(img, pts, rgb, alpha):
                           round(b + (rgb[2] - b) * alpha))
 
 
-def render_png(path, settings, text, suffix, screen=(1280, 800)):
+def render_png(path, settings, text, suffix, screen=(1280, 800), battery=None):
     sw, sh = screen
-    bw, bh, polys = o.layout(settings, text, suffix)
+    bw, bh, polys = o.layout(settings, text, suffix, battery=battery)
     ox, oy = o.place(settings, bw, bh, sw, sh)
     # Subtle checkerboard "game" background so transparency is visible.
     img = [[(46, 52, 62) if ((x // 16 + y // 16) % 2) else (54, 60, 72) for x in range(sw)]
@@ -102,12 +103,30 @@ def check():
             s = dict(o.DEFAULTS, style=style, size=size)
             for bg in (0, 35):
                 s["bg_opacity"] = bg
-                bw, bh, polys = o.layout(s, "88:88:88", "PM")
-                assert polys
-                for poly in polys:
-                    assert len(poly) >= 4
-                    for px, py in poly:
-                        assert 0 <= px <= bw and 0 <= py <= bh, (style, size, px, py, bw, bh)
+                for battery in (None, 0, 85, 100):
+                    bw, bh, polys = o.layout(s, "88:88:88", "PM", battery=battery)
+                    assert polys
+                    for poly in polys:
+                        assert len(poly) >= 4
+                        for px, py in poly:
+                            assert 0 <= px <= bw and 0 <= py <= bh, (style, size, px, py, bw, bh)
+
+    # Battery: skip chargers and peripherals, cope with missing or bad data
+    with tempfile.TemporaryDirectory() as base:
+        def supply(name, **files):
+            os.makedirs(os.path.join(base, name), exist_ok=True)
+            for key, value in files.items():
+                with open(os.path.join(base, name, key), "w") as f:
+                    f.write(value + "\n")
+
+        assert o.read_battery(os.path.join(base, "missing")) is None
+        supply("ACAD", type="Mains", online="1")
+        supply("A_controller", type="Battery", scope="Device", capacity="12")
+        assert o.read_battery(base) is None
+        supply("BAT1", type="Battery", capacity="oops")
+        assert o.read_battery(base) is None
+        supply("BAT1", capacity="85")
+        assert o.read_battery(base) == 85
 
     # Placement keeps the box on screen at the extremes
     for x in (0, 50, 100):
@@ -159,4 +178,10 @@ if __name__ == "__main__":
                    "21:47:05", "")
         render_png(os.path.join(out, "segment_tiny_top_left.png"),
                    dict(D, size=16, x=0, y=0, margin=4), "21:47", "")
+        for style in ("segment", "dots"):
+            render_png(os.path.join(out, "battery_%s.png" % style),
+                       dict(D, style=style, size=90, x=50, y=50, format24=False),
+                       "10:39", "PM", screen=(800, 300), battery=85)
+            render_png(os.path.join(out, "battery_%s_small.png" % style),
+                       dict(D, style=style, size=24), "21:47", "", screen=(300, 100), battery=100)
         print("previews written to", out)
