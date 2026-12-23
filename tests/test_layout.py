@@ -7,10 +7,12 @@ Runs anywhere (no Steam Deck needed): it uses the same layout code the
 overlay uses, and paints the rectangles into an image.
 """
 
+import json
 import os
 import struct
 import sys
 import tempfile
+import types
 import zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "py_modules"))
@@ -79,6 +81,91 @@ def render_png(path, settings, text, suffix, screen=(1280, 800), battery=None):
         f.write(chunk(b"IHDR", struct.pack(">IIBBBBB", sw, sh, 8, 2, 0, 0, 0)))
         f.write(chunk(b"IDAT", zlib.compress(raw, 6)))
         f.write(chunk(b"IEND", b""))
+
+
+def simulate(settings, seconds, events=()):
+    """Run the real overlay loop on a fake clock. Returns (wakes, draws).
+
+    events: (second, action) pairs, where action is a function called with
+    the settings path, or "expose".
+    """
+    class Done(Exception):
+        pass
+
+    now = [1_700_000_000 - 1_700_000_000 % 60 + 0.5]
+    start = now[0]
+    draws, wakes, pending = [], [], []
+    events = list(events)
+
+    class FakeOverlay:
+        def check_resize(self):
+            return False
+
+        def draw(self, s, text, suffix, colon, battery=None):
+            draws.append((now[0] - start, text, s["size"], battery))
+
+        def drain_events(self):
+            got = bool(pending)
+            pending.clear()
+            return got, got
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "settings.json")
+
+        def save(values, stamp=[1000]):
+            with open(path, "w") as f:
+                json.dump(values, f)
+            stamp[0] += 1
+            os.utime(path, (stamp[0], stamp[0]))
+
+        def wait(timeout):
+            assert timeout > 0
+            target = now[0] + timeout
+            if events and start + events[0][0] <= target:
+                at, action = events.pop(0)
+                target = start + at
+                if action == "expose":
+                    pending.append(1)
+                else:
+                    save(action)
+            now[0] = target
+            wakes.append(now[0] - start)
+            if now[0] - start >= seconds:
+                raise Done
+
+        save(settings)
+        real = o.time
+        o.time = types.SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0],
+                                       localtime=real.gmtime)
+        try:
+            o.run(FakeOverlay(), path, wait)
+        except Done:
+            pass
+        finally:
+            o.time = real
+    return wakes, draws
+
+
+def check_power():
+    minutes = 10
+    for name, extra, max_wakes, max_draws in (
+            ("default", {}, 14, 1.1),
+            ("battery", {"show_battery": True}, 14, 1.1),
+            ("seconds", {"show_seconds": True}, 61, 60.1),
+            ("blinking colon", {"blink_colon": True}, 61, 60.1)):
+        wakes, draws = simulate(dict(o.DEFAULTS, **extra), minutes * 60)
+        w, d = len(wakes) / minutes, len(draws) / minutes
+        print("%-15s %5.1f wake-ups/min %5.1f draws/min" % (name, w, d))
+        assert w <= max_wakes and d <= max_draws, (name, w, d)
+        # Never late: each new minute is drawn within 0.1 s
+        if name == "default":
+            late = [(t + 0.5) % 60 for t, *_ in draws[1:]]
+            assert len(late) >= minutes - 1 and max(late) < 0.1, late
+
+    # A poke applies new settings at once, an exposure redraws at once
+    _, draws = simulate(dict(o.DEFAULTS), 30, [(11, dict(o.DEFAULTS, size=99)), (22, "expose")])
+    assert [(round(t), size) for t, _, size, _ in draws] == [(0, 48), (11, 99), (22, 99)], draws
+    print("power checks OK")
 
 
 def check():
@@ -165,6 +252,7 @@ def check():
 
 if __name__ == "__main__":
     check()
+    check_power()
     if len(sys.argv) > 1:
         out = sys.argv[1]
         os.makedirs(out, exist_ok=True)

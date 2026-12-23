@@ -38,6 +38,7 @@ DEFAULT_SETTINGS = {
 # seconds (the display can vanish for a moment while docking).
 MAX_QUICK_FAILURES = 5
 SLOW_RETRY = 30
+WATCHDOG_INTERVAL = 5
 
 
 def find_python():
@@ -107,7 +108,7 @@ class Plugin:
             self.proc = subprocess.Popen(
                 [find_python(), "-u", OVERLAY_SCRIPT, SETTINGS_PATH],
                 env=env, stdout=log, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL, close_fds=True)
+                stdin=subprocess.PIPE, bufsize=0, close_fds=True)
             self.started_at = time.time()
             decky.logger.info(f"Overlay started (pid {self.proc.pid})")
         except Exception as e:
@@ -116,6 +117,14 @@ class Plugin:
             decky.logger.error(self.last_error)
         finally:
             log.close()
+
+    def _wake_overlay(self):
+        """Make the overlay read the new settings now instead of on its next wake-up."""
+        if self._running():
+            try:
+                self.proc.stdin.write(b"\n")
+            except OSError:
+                pass  # it just exited: the watchdog takes care of it
 
     def _stop(self):
         if self.proc is None:
@@ -143,12 +152,13 @@ class Plugin:
             self.quick_failures = 0
             self.last_error = ""
             self._start()
+            self._wake_overlay()
         else:
             self._stop()
 
     async def _watchdog(self):
         while True:
-            await asyncio.sleep(2)
+            await asyncio.sleep(WATCHDOG_INTERVAL)
             try:
                 if self.proc is not None and self.proc.poll() is not None:
                     code = self.proc.returncode

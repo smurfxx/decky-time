@@ -8,7 +8,7 @@ import {
   ToggleField,
   staticClasses,
 } from "@decky/ui";
-import { callable, definePlugin, toaster } from "@decky/api";
+import { callable, definePlugin, toaster, useQuickAccessVisible } from "@decky/api";
 import { useEffect, useRef, useState } from "react";
 import { FaClock } from "react-icons/fa";
 import { UpdateInfo, checkForUpdate, installUpdate } from "./updater";
@@ -181,17 +181,22 @@ function Content() {
   const [status, setStatus] = useState<Status | null>(null);
   const pending = useRef<Partial<Settings>>({});
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const visible = useQuickAccessVisible();
 
   useEffect(() => {
     getSettings().then(setLocal);
+    return () => flush();
+  }, []);
+
+  // Steam can keep the panel mounted after closing the menu: only poll the
+  // status while someone is looking at it.
+  useEffect(() => {
+    if (!visible) return undefined;
     const refresh = () => getStatus().then(setStatus).catch(() => undefined);
     refresh();
     const id = setInterval(refresh, 2000);
-    return () => {
-      clearInterval(id);
-      flush();
-    };
-  }, []);
+    return () => clearInterval(id);
+  }, [visible]);
 
   const flush = () => {
     if (timer.current) clearTimeout(timer.current);
@@ -434,7 +439,19 @@ export default definePlugin(() => {
     }
   };
   pollGame();
-  const gamePoll = setInterval(pollGame, 2000);
+  // Steam tells us when a game starts or stops. MainRunningApp can lag behind
+  // the event, so look again shortly after; the slow poll is a safety net.
+  let gameChecks: ReturnType<typeof setTimeout>[] = [];
+  let gameEvents: { unregister(): void } | undefined;
+  try {
+    gameEvents = SteamClient.GameSessions.RegisterForAppLifetimeNotifications(() => {
+      gameChecks.forEach(clearTimeout);
+      gameChecks = [0, 2000, 5000].map((ms) => setTimeout(pollGame, ms));
+    });
+  } catch (e) {
+    console.warn("Decky Time: no game start/stop events, polling only", e);
+  }
+  const gamePoll = setInterval(pollGame, gameEvents ? 15000 : 2000);
 
   // Look for updates shortly after startup, then every 6 hours.
   const autoCheck = async () => {
@@ -454,6 +471,8 @@ export default definePlugin(() => {
     content: <Content />,
     icon: <FaClock />,
     onDismount() {
+      gameEvents?.unregister();
+      gameChecks.forEach(clearTimeout);
       clearInterval(gamePoll);
       clearTimeout(firstCheck);
       clearInterval(updatePoll);

@@ -13,7 +13,9 @@ are drawn as filled polygons, so they scale to any size without fonts.
 Usage: python3 decky_time_overlay.py /path/to/settings.json
 
 The settings file is re-read whenever it changes, so the plugin can tweak
-size, position and colours live without restarting this process.
+size, position and colours live without restarting this process. A byte on
+stdin makes it look at the file at once; otherwise it sleeps until the time
+shown has to change, to use as little power as possible.
 """
 
 import ctypes
@@ -21,6 +23,7 @@ import ctypes.util
 import json
 import math
 import os
+import select
 import sys
 import time
 
@@ -50,7 +53,12 @@ DEFAULTS = {
 }
 
 POWER_SUPPLY_DIR = "/sys/class/power_supply"
-BATTERY_POLL = 10  # seconds between battery readings
+BATTERY_POLL = 30  # seconds between battery readings
+
+# Longest sleep. Settings, screen changes and exposures wake the overlay at
+# once; this cap only bounds how long the clock can be stale after the Deck
+# resumes from sleep, because timeouts don't advance while it is suspended.
+MAX_SLEEP = 5
 
 REFERENCE_HEIGHT = 800  # Steam Deck LCD/OLED: 1280x800
 
@@ -155,6 +163,13 @@ def time_text(settings, now=None):
     if settings["format24"] or not settings["show_ampm"]:
         suffix = ""
     return text, suffix
+
+
+def next_delay(settings, now):
+    """Seconds to sleep before the clock can need a redraw."""
+    period = 1 if settings["show_seconds"] or settings["blink_colon"] else 60
+    # A little past the boundary, so we never wake just before it.
+    return min(MAX_SLEEP, period - now % period + 0.02)
 
 
 def _rect(x, y, w, h):
@@ -358,6 +373,9 @@ PROP_MODE_REPLACE = 0
 SHAPE_SET = 0
 SHAPE_INPUT = 2
 UNSORTED = 0
+EXPOSURE_MASK = 1 << 15
+STRUCTURE_NOTIFY_MASK = 1 << 17
+EXPOSE = 12
 CONVEX = 2
 COORD_MODE_ORIGIN = 0
 
@@ -417,6 +435,10 @@ class Overlay:
         x.XMoveResizeWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
                                         ctypes.c_uint, ctypes.c_uint]
 
+        x.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        x.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+        x.XSetGraphicsExposures.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+
         self.dpy = x.XOpenDisplay(None)
         if not self.dpy:
             raise RuntimeError("cannot open X display %r" % os.environ.get("DISPLAY"))
@@ -448,8 +470,15 @@ class Overlay:
 
         self._make_click_through()
 
+        # Be told when the screen is resized or our contents are lost,
+        # instead of polling and redrawing just in case.
+        x.XSelectInput(self.dpy, root, STRUCTURE_NOTIFY_MASK)
+        x.XSelectInput(self.dpy, self.win, EXPOSURE_MASK)
+
         x.XMapWindow(self.dpy, self.win)
         self.gc = x.XCreateGC(self.dpy, self.win, 0, None)
+        # Otherwise every XCopyArea sends back an event that wakes us up.
+        x.XSetGraphicsExposures(self.dpy, self.gc, 0)
         self.pixmap = x.XCreatePixmap(self.dpy, self.win, self.width, self.height, 32)
         x.XFlush(self.dpy)
         self.last_box = None
@@ -529,11 +558,85 @@ class Overlay:
         x.XFlush(self.dpy)
         self.last_box = (nx, ny, nw, nh)
 
+    def drain_events(self):
+        """Empty the X queue. Returns (any event, contents lost)."""
+        got = exposed = False
+        ev = ctypes.create_string_buffer(192)
+        while self.x.XPending(self.dpy):
+            self.x.XNextEvent(self.dpy, ev)
+            got = True
+            if ctypes.c_int.from_buffer(ev).value == EXPOSE:
+                exposed = True
+        return got, exposed
+
+    def fileno(self):
+        return self.x.XConnectionNumber(self.dpy)
+
     def close(self):
         try:
             self.x.XCloseDisplay(self.dpy)
         except Exception:
             pass
+
+
+class Waiter:
+    """Sleeps until a timeout, an X event or a poke from the plugin backend."""
+
+    def __init__(self, overlay, wake_fd):
+        self.overlay = overlay
+        self.wake_fd = wake_fd
+
+    def __call__(self, timeout):
+        fds = [self.overlay]
+        if self.wake_fd is not None:
+            fds.append(self.wake_fd)
+        ready, _, _ = select.select(fds, [], [], timeout)
+        # The backend writes a byte to our stdin after saving the settings.
+        if self.wake_fd in ready and not os.read(self.wake_fd, 4096):
+            self.wake_fd = None  # closed: it would be "ready" forever
+
+
+def run(overlay, path, wait):
+    settings = load_settings(path)
+    mtime = None
+    last_state = None
+    battery = None
+    battery_read_at = None
+    while True:
+        try:
+            m = os.stat(path).st_mtime
+        except OSError:
+            m = None
+        if m != mtime:
+            mtime = m
+            settings = load_settings(path)
+            last_state = None
+
+        if overlay.check_resize():
+            last_state = None
+
+        now = time.time()
+        text, suffix = time_text(settings, now)
+        colon_visible = not settings["blink_colon"] or int(now) % 2 == 0
+        if not settings["show_battery"]:
+            battery = battery_read_at = None
+        elif battery_read_at is None or time.monotonic() - battery_read_at >= BATTERY_POLL:
+            battery = read_battery()
+            battery_read_at = time.monotonic()
+
+        # Every draw makes gamescope compose a new frame: only when needed.
+        state = (text, suffix, colon_visible, battery)
+        if state != last_state:
+            overlay.draw(settings, text, suffix, colon_visible, battery)
+            last_state = state
+
+        # Xlib may have queued events while we were talking to the server,
+        # and select() would not report those.
+        got_events, exposed = overlay.drain_events()
+        if exposed:
+            last_state = None
+        if not got_events:
+            wait(next_delay(settings, time.time()))
 
 
 def main():
@@ -544,51 +647,8 @@ def main():
     overlay = Overlay()
     print("overlay started on %dx%d" % (overlay.width, overlay.height), flush=True)
 
-    settings = load_settings(path)
-    mtime = None
-    last_state = None
-    last_full_redraw = 0.0
-    battery = None
-    battery_read_at = None
     try:
-        while True:
-            try:
-                m = os.stat(path).st_mtime
-            except OSError:
-                m = None
-            if m != mtime:
-                mtime = m
-                settings = load_settings(path)
-                last_state = None
-
-            if overlay.check_resize():
-                last_state = None
-
-            now = time.time()
-            text, suffix = time_text(settings, now)
-            colon_visible = not settings["blink_colon"] or int(now) % 2 == 0
-            if not settings["show_battery"]:
-                battery = battery_read_at = None
-            elif battery_read_at is None or time.monotonic() - battery_read_at >= BATTERY_POLL:
-                battery = read_battery()
-                battery_read_at = time.monotonic()
-            state = (text, suffix, colon_visible, battery)
-            # Redraw on change, and every few seconds in case the
-            # compositor dropped our contents.
-            if state != last_state or now - last_full_redraw > 5:
-                overlay.draw(settings, text, suffix, colon_visible, battery)
-                last_state = state
-                last_full_redraw = now
-
-            # Drain any X events so the queue never grows.
-            while overlay.x.XPending(overlay.dpy):
-                ev = ctypes.create_string_buffer(192)
-                overlay.x.XNextEvent(overlay.dpy, ev)
-
-            # Wake shortly after the next second boundary.
-            time.sleep(max(0.05, 1.0 - (time.time() % 1.0) + 0.02)
-                       if settings["show_seconds"] or settings["blink_colon"]
-                       else 0.5)
+        run(overlay, path, Waiter(overlay, sys.stdin.fileno()))
     except KeyboardInterrupt:
         pass
     finally:

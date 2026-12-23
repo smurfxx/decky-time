@@ -25,6 +25,7 @@ Every change applies live and is saved in `settings.json` in the plugin's folder
 - `src/index.tsx` is the Quick Access panel (React, `@decky/ui`).
 - `main.py` is the Decky backend. It saves the settings and starts and watches the overlay process.
 - `py_modules/decky_time_overlay.py` is the overlay. It runs on the system `python3` and talks to X11 directly with `ctypes`. It creates a transparent 32-bit ARGB window with the `GAMESCOPE_EXTERNAL_OVERLAY` property, which gamescope composites above the game, the same technique [OverLaid](https://github.com/TheLogicMaster/OverLaid) uses. Digits are filled polygons, so they need no fonts, scale to any size and need no compiled binary. The process re-reads the settings file whenever it changes.
+- **Power use**: the overlay is event-driven. It redraws only when what it shows changes (once a minute with the default settings) and sleeps in between. Seconds and the blinking colon need a redraw every second, so leave them off for the lowest power use.
 
 If the overlay can't start, the error shows in the plugin panel. The full log is in `overlay.log` in the plugin's folder under `~/homebrew/logs/`.
 
