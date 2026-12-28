@@ -29,6 +29,7 @@ DEFAULT_SETTINGS = {
     "show_ampm": True,
     "blink_colon": False,
     "show_battery": False,
+    "show_fps": False,
     "scale_with_resolution": True,
     "check_updates": True,
 }
@@ -147,6 +148,24 @@ class Plugin:
         except OSError:
             return ""
 
+    def _fps_error(self):
+        """Why the running overlay can't show the FPS, "" if it can."""
+        if not (self.settings.get("show_fps") and self._running()):
+            return ""
+        try:
+            with open(OVERLAY_LOG, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 4096))
+                lines = f.read().decode(errors="replace").splitlines()
+        except OSError:
+            return ""
+        for line in reversed(lines):
+            if line.startswith("--- starting overlay"):
+                break
+            if line.startswith("fps: "):
+                return line[len("fps: "):] if line.startswith("fps: unavailable") else ""
+        return ""
+
     def _apply(self):
         if self._should_run():
             self.quick_failures = 0
@@ -204,6 +223,7 @@ class Plugin:
         return {
             "running": self._running(),
             "error": "" if self._running() else self.last_error,
+            "fps_error": self._fps_error(),
             "version": getattr(decky, "DECKY_PLUGIN_VERSION", ""),
         }
 

@@ -32,6 +32,7 @@ interface Settings {
   show_ampm: boolean;
   blink_colon: boolean;
   show_battery: boolean;
+  show_fps: boolean;
   scale_with_resolution: boolean;
   check_updates: boolean;
 }
@@ -39,6 +40,7 @@ interface Settings {
 interface Status {
   running: boolean;
   error: string;
+  fps_error: string;
   version: string;
 }
 
@@ -411,6 +413,21 @@ function Content() {
             onChange={(v) => update({ show_battery: v }, true)}
           />
         </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Show FPS"
+            description="Frame rate of the running game, updated every 2 seconds. Uses a little more power."
+            checked={s.show_fps}
+            onChange={(v) => update({ show_fps: v }, true)}
+          />
+        </PanelSectionRow>
+        {s.show_fps && status?.fps_error && (
+          <PanelSectionRow>
+            <div style={{ color: "#ff8080", fontSize: "12px", wordBreak: "break-word" }}>
+              FPS {status.fps_error}
+            </div>
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={() => resetSettings().then(setLocal)}>
             Reset to defaults

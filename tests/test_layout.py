@@ -47,9 +47,9 @@ def fill_poly(img, pts, rgb, alpha):
                           round(b + (rgb[2] - b) * alpha))
 
 
-def render_png(path, settings, text, suffix, screen=(1280, 800), battery=None):
+def render_png(path, settings, text, suffix, screen=(1280, 800), battery=None, fps=None):
     sw, sh = screen
-    bw, bh, polys = o.layout(settings, text, suffix, battery=battery)
+    bw, bh, polys = o.layout(settings, text, suffix, battery=battery, fps=fps)
     ox, oy = o.place(settings, bw, bh, sw, sh)
     # Subtle checkerboard "game" background so transparency is visible.
     img = [[(46, 52, 62) if ((x // 16 + y // 16) % 2) else (54, 60, 72) for x in range(sw)]
@@ -83,7 +83,7 @@ def render_png(path, settings, text, suffix, screen=(1280, 800), battery=None):
         f.write(chunk(b"IEND", b""))
 
 
-def simulate(settings, seconds, events=()):
+def simulate(settings, seconds, events=(), game=lambda t: 0):
     """Run the real overlay loop on a fake clock. Returns (wakes, draws).
 
     events: (second, action) pairs, where action is a function called with
@@ -97,12 +97,23 @@ def simulate(settings, seconds, events=()):
     draws, wakes, pending = [], [], []
     events = list(events)
 
+    class FakeMeter:
+        def measure(self, app):
+            now[0] += 0.33  # a burst of 20 frames at 60 FPS
+            return app
+
+        def close(self):
+            pass
+
     class FakeOverlay:
         def check_resize(self):
             return False
 
-        def draw(self, s, text, suffix, colon, battery=None):
-            draws.append((now[0] - start, text, s["size"], battery))
+        def draw(self, s, text, suffix, colon, battery=None, fps=None):
+            draws.append((now[0] - start, text, s["size"], fps))
+
+        def focused_game(self):
+            return game(now[0] - start)
 
         def drain_events(self):
             got = bool(pending)
@@ -138,7 +149,7 @@ def simulate(settings, seconds, events=()):
         o.time = types.SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0],
                                        localtime=real.gmtime)
         try:
-            o.run(FakeOverlay(), path, wait)
+            o.run(FakeOverlay(), path, wait, FakeMeter())
         except Done:
             pass
         finally:
@@ -165,6 +176,25 @@ def check_power():
     # A poke applies new settings at once, an exposure redraws at once
     _, draws = simulate(dict(o.DEFAULTS), 30, [(11, dict(o.DEFAULTS, size=99)), (22, "expose")])
     assert [(round(t), size) for t, _, size, _ in draws] == [(0, 48), (11, 99), (22, 99)], draws
+
+    # FPS: shown only while a game is on screen, gone when switched off
+    on = dict(o.DEFAULTS, show_fps=True)
+    wakes, draws = simulate(on, 60, [(40, dict(o.DEFAULTS))], game=lambda t: 60 if 10 <= t < 30 else 0)
+    shown = [(t, fps) for t, _, _, fps in draws]
+    print("fps draws:", [(round(t, 1), fps) for t, fps in shown])
+    assert shown[0][1] is None and shown[1][1] == 60 and 10 <= shown[1][0] <= 15.5, shown
+    assert shown[2][1] is None and 30 <= shown[2][0] <= 32.5, shown
+    # A changing frame rate costs one draw per measurement, about 2 s apart
+    wakes, draws = simulate(on, 600, game=lambda t: 30 + int(t) % 31)
+    print("%-15s %5.1f wake-ups/min %5.1f draws/min" % ("fps", len(wakes) / 10, len(draws) / 10))
+    # 300 measurements + 10 new minutes + the first draw
+    assert len(draws) <= 311 and len(wakes) <= 311, (len(wakes), len(draws))
+    # Measuring must not delay the seconds
+    _, draws = simulate(dict(on, show_seconds=True), 60, game=lambda t: 60)
+    ticks = {}
+    for t, text, _, _ in draws:
+        ticks.setdefault(text, (t + 0.5) % 1)
+    assert len(ticks) >= 60 and max(list(ticks.values())[1:]) < 0.1, ticks
     print("power checks OK")
 
 
@@ -190,8 +220,8 @@ def check():
             s = dict(o.DEFAULTS, style=style, size=size)
             for bg in (0, 35):
                 s["bg_opacity"] = bg
-                for battery in (None, 0, 85, 100):
-                    bw, bh, polys = o.layout(s, "88:88:88", "PM", battery=battery)
+                for battery, fps in ((None, None), (0, 0), (85, 60), (100, 999), (None, 60)):
+                    bw, bh, polys = o.layout(s, "88:88:88", "PM", battery=battery, fps=fps)
                     assert polys
                     for poly in polys:
                         assert len(poly) >= 4
@@ -272,4 +302,10 @@ if __name__ == "__main__":
                        "10:39", "PM", screen=(800, 300), battery=85)
             render_png(os.path.join(out, "battery_%s_small.png" % style),
                        dict(D, style=style, size=24), "21:47", "", screen=(300, 100), battery=100)
+        for style in ("segment", "dots"):
+            render_png(os.path.join(out, "fps_%s.png" % style),
+                       dict(D, style=style, size=80, x=50, y=50), "21:47", "",
+                       screen=(800, 300), battery=85, fps=60)
+        render_png(os.path.join(out, "fps_small.png"), dict(D, size=24), "21:47", "",
+                   screen=(300, 100), fps=60)
         print("previews written to", out)

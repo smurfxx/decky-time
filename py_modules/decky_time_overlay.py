@@ -27,6 +27,8 @@ import select
 import sys
 import time
 
+from gamescope_fps import FpsMeter
+
 # --------------------------------------------------------------------------
 # Settings
 # --------------------------------------------------------------------------
@@ -46,6 +48,7 @@ DEFAULTS = {
     "show_ampm": True,     # only used with the 12-hour format
     "blink_colon": False,
     "show_battery": False,  # battery percentage next to the time
+    "show_fps": False,      # frame rate of the running game
     # Size and margin are meant for the Deck's own 800 px tall screen and
     # are scaled to the current resolution (e.g. x1.35 on a 1080p TV), so
     # the clock keeps the same proportions when docked.
@@ -54,6 +57,9 @@ DEFAULTS = {
 
 POWER_SUPPLY_DIR = "/sys/class/power_supply"
 BATTERY_POLL = 30  # seconds between battery readings
+
+FPS_POLL = 2       # seconds between frame rate measurements
+STEAM_APP_ID = 769  # what gamescope calls the Steam interface itself
 
 # Longest sleep. Settings, screen changes and exposures wake the overlay at
 # once; this cap only bounds how long the clock can be stale after the Deck
@@ -143,6 +149,8 @@ DOTS = {
     "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
     "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
     "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    "F": ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
     "M": ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
 }
 
@@ -248,7 +256,7 @@ def _percent_glyph(x, y, h, polys):
     return w
 
 
-def layout(settings, text, suffix, colon_visible=True, battery=None):
+def layout(settings, text, suffix, colon_visible=True, battery=None, fps=None):
     """
     Compute the clock shapes relative to the clock box origin.
 
@@ -271,22 +279,31 @@ def layout(settings, text, suffix, colon_visible=True, battery=None):
         else:
             x += glyph(ch, x, pad, h, polys)
 
-    if suffix:
-        sh = max(7, round(h * 0.42))      # AM/PM in small dot matrix letters
-        x += h * 0.18
-        for i, ch in enumerate(suffix):
+    def letters(word, x, y, lh):
+        """Small dot matrix letters. Returns the x where they end."""
+        for i, ch in enumerate(word):
             if i:
-                x += max(1.0, sh * 0.12)
-            x += _dots_glyph(ch, x, pad, sh, polys)
+                x += max(1.0, lh * 0.12)
+            x += _dots_glyph(ch, x, y, lh, polys)
+        return x
 
+    if suffix:
+        x = letters(suffix, x + h * 0.18, pad, max(7, round(h * 0.42)))
+
+    # Smaller than the time and centred on it, so they don't mix up.
+    small = max(7, round(h * 0.6))
+    top = pad + (h - small) / 2.0
+    if fps is not None:
+        x += h * 0.4
+        for ch in str(fps):
+            x += glyph(ch, x, top, small, polys) + spacing * 0.6
+        lh = min(small, max(7, round(small * 0.5)))
+        x = letters("FPS", x, top + small - lh, lh)
     if battery is not None:
-        # Smaller than the time and centred on it, so the two don't mix up.
-        bh = max(7, round(h * 0.6))
-        by = pad + (h - bh) / 2.0
         x += h * 0.4
         for ch in str(battery):
-            x += glyph(ch, x, by, bh, polys) + spacing * 0.6
-        x += _percent_glyph(x, by, bh, polys)
+            x += glyph(ch, x, top, small, polys) + spacing * 0.6
+        x += _percent_glyph(x, top, small, polys)
 
     return int(math.ceil(x)) + pad, h + 2 * pad, polys
 
@@ -435,6 +452,12 @@ class Overlay:
         x.XMoveResizeWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
                                         ctypes.c_uint, ctypes.c_uint]
 
+        x.XGetWindowProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+                                         ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+                                         ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                                         ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                                         ctypes.POINTER(ctypes.c_void_p)]
+        x.XFree.argtypes = [ctypes.c_void_p]
         x.XConnectionNumber.argtypes = [ctypes.c_void_p]
         x.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
         x.XSetGraphicsExposures.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
@@ -468,6 +491,8 @@ class Overlay:
         x.XChangeProperty(self.dpy, self.win, atom, XA_CARDINAL, 32, PROP_MODE_REPLACE,
                           ctypes.byref(one), 1)
 
+        self.focused_app_atom = x.XInternAtom(self.dpy, b"GAMESCOPE_FOCUSED_APP_GFX", 0)
+
         self._make_click_through()
 
         # Be told when the screen is resized or our contents are lost,
@@ -493,6 +518,22 @@ class Overlay:
                                    ctypes.byref(b), ctypes.byref(d)):
             return None
         return w.value, h.value
+
+    def focused_game(self):
+        """App id of the game on screen, 0 if there is none."""
+        kind, size, left = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_ulong()
+        fmt = ctypes.c_int()
+        data = ctypes.c_void_p()
+        failed = self.x.XGetWindowProperty(
+            self.dpy, self.root, self.focused_app_atom, 0, 1, 0, XA_CARDINAL, ctypes.byref(kind),
+            ctypes.byref(fmt), ctypes.byref(size), ctypes.byref(left), ctypes.byref(data))
+        app = 0
+        if not failed and data.value:
+            if fmt.value == 32 and size.value:
+                # Xlib hands out 32-bit items as C longs.
+                app = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))[0] & 0xFFFFFFFF
+            self.x.XFree(data)
+        return 0 if app == STEAM_APP_ID else app
 
     def check_resize(self):
         """Follow the screen size, e.g. when docking to an external display."""
@@ -520,10 +561,10 @@ class Overlay:
         except OSError as e:
             print("click-through not available: %s" % e, flush=True)
 
-    def draw(self, settings, text, suffix, colon_visible, battery=None):
+    def draw(self, settings, text, suffix, colon_visible, battery=None, fps=None):
         x = self.x
         settings = effective_settings(settings, self.height)
-        box_w, box_h, polys = layout(settings, text, suffix, colon_visible, battery)
+        box_w, box_h, polys = layout(settings, text, suffix, colon_visible, battery, fps)
         ox, oy = place(settings, box_w, box_h, self.width, self.height)
 
         # Clear only what the previous frame used, then draw into the pixmap.
@@ -596,12 +637,14 @@ class Waiter:
             self.wake_fd = None  # closed: it would be "ready" forever
 
 
-def run(overlay, path, wait):
+def run(overlay, path, wait, fps_meter):
     settings = load_settings(path)
     mtime = None
     last_state = None
     battery = None
     battery_read_at = None
+    fps = None
+    fps_due = 0.0
     while True:
         try:
             m = os.stat(path).st_mtime
@@ -624,10 +667,14 @@ def run(overlay, path, wait):
             battery = read_battery()
             battery_read_at = time.monotonic()
 
+        if not settings["show_fps"] and (fps is not None or fps_due):
+            fps_meter.close()
+            fps, fps_due = None, 0.0
+
         # Every draw makes gamescope compose a new frame: only when needed.
-        state = (text, suffix, colon_visible, battery)
+        state = (text, suffix, colon_visible, battery, fps)
         if state != last_state:
-            overlay.draw(settings, text, suffix, colon_visible, battery)
+            overlay.draw(settings, text, suffix, colon_visible, battery, fps)
             last_state = state
 
         # Xlib may have queued events while we were talking to the server,
@@ -635,8 +682,26 @@ def run(overlay, path, wait):
         got_events, exposed = overlay.drain_events()
         if exposed:
             last_state = None
-        if not got_events:
-            wait(next_delay(settings, time.time()))
+        if got_events:
+            continue
+
+        delay = next_delay(settings, time.time())
+        if settings["show_fps"]:
+            # Measured after drawing, because it takes up to half a second
+            # and the time must not be late.
+            every_second = settings["show_seconds"] or settings["blink_colon"]
+            started = time.monotonic()
+            # Ticks are not perfectly regular: don't skip one for a hair.
+            if started >= fps_due - (0.1 if every_second else 0):
+                game = overlay.focused_game()
+                fps = fps_meter.measure(game) if game else None
+                fps_due = started + (FPS_POLL if game else MAX_SLEEP)
+                continue
+            # When we wake every second anyway, measure only right after a
+            # tick: a burst started later could still be running at the next.
+            if not every_second:
+                delay = min(delay, max(0.01, fps_due - started))
+        wait(delay)
 
 
 def main():
@@ -648,7 +713,7 @@ def main():
     print("overlay started on %dx%d" % (overlay.width, overlay.height), flush=True)
 
     try:
-        run(overlay, path, Waiter(overlay, sys.stdin.fileno()))
+        run(overlay, path, Waiter(overlay, sys.stdin.fileno()), FpsMeter())
     except KeyboardInterrupt:
         pass
     finally:

@@ -14,6 +14,7 @@ A [Decky Loader](https://decky.xyz/) plugin that keeps the current time (`hh:mm`
 - **Look**: 7-segment or dot-matrix style, 11 colours, clock opacity, and an optional background box with its own colour and opacity.
 - **Format**: 24 h or 12 h (with or without AM/PM), optional seconds, optional blinking colon.
 - **Battery** (optional, off by default): the Deck's charge percentage next to the time. Turn on **Show battery percentage** in the Format section.
+- **FPS** (optional, off by default): the running game's frame rate, averaged over a short burst every 2 seconds. It needs a SteamOS version whose gamescope can report it (added in July 2025); otherwise the panel says so. Useful because some gamescope versions show only one overlay at a time, so Steam's performance overlay hides while the clock is on.
 - **Only while a game is running**, if you don't need it in the Steam menus.
 - **Same proportions when docked**: size and margin are set for the Deck's 800 px tall screen and scaled to the current resolution, so the clock looks the same on a 1080p or 4K TV. The overlay follows resolution changes while it runs. You can turn this off to keep fixed pixels.
 - **Updates from GitHub**: the plugin checks the latest GitHub release at startup and every 6 hours, shows a notification, and installs the update through Decky's own install dialog. You can turn off the automatic check and check by hand from the panel.
@@ -25,7 +26,8 @@ Every change applies live and is saved in `settings.json` in the plugin's folder
 - `src/index.tsx` is the Quick Access panel (React, `@decky/ui`).
 - `main.py` is the Decky backend. It saves the settings and starts and watches the overlay process.
 - `py_modules/decky_time_overlay.py` is the overlay. It runs on the system `python3` and talks to X11 directly with `ctypes`. It creates a transparent 32-bit ARGB window with the `GAMESCOPE_EXTERNAL_OVERLAY` property, which gamescope composites above the game, the same technique [OverLaid](https://github.com/TheLogicMaster/OverLaid) uses. Digits are filled polygons, so they need no fonts, scale to any size and need no compiled binary. The process re-reads the settings file whenever it changes.
-- **Power use**: the overlay is event-driven. It redraws only when what it shows changes (once a minute with the default settings) and sleeps in between. Seconds and the blinking colon need a redraw every second, so leave them off for the lowest power use.
+- **Power use**: the overlay is event-driven. It redraws only when what it shows changes (once a minute with the default settings) and sleeps in between. Seconds and the blinking colon need a redraw every second, and the FPS are measured every 2 seconds, so leave them off for the lowest power use.
+- `py_modules/gamescope_fps.py` reads the frame times from gamescope's Wayland socket (`gamescope_control`, `request_app_performance_stats`).
 
 If the overlay can't start, the error shows in the plugin panel. The full log is in `overlay.log` in the plugin's folder under `~/homebrew/logs/`.
 
